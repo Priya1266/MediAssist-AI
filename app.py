@@ -1199,7 +1199,8 @@ elif page == "Prescription Reader":
             try:
 
                 pdf_bytes = generate_report(
-                    st.session_state.extraction_report
+                    st.session_state.extraction_report,
+                    analysis_result=st.session_state.get("analysis_result"),
                 )
 
                 st.download_button(

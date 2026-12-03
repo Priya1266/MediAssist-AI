@@ -495,3 +495,178 @@ def source_catalogue_status(
         })
 
     return output
+
+def _normalize_medicine_name(value: Any) -> str:
+    """Normalize a medicine name for conservative exact matching."""
+    if value is None:
+        return ""
+
+    if isinstance(value, (list, tuple, set)):
+        return ""
+
+    text = str(value).strip().casefold()
+
+    return " ".join(
+        "".join(
+            char if char.isalnum() else " "
+            for char in text
+        ).split()
+    )
+
+
+def _get_medicine_ingredients(medicine: Any) -> set[str]:
+    """Extract explicitly supplied medicine names and ingredients."""
+    if isinstance(medicine, str):
+        values = [medicine]
+
+    elif isinstance(medicine, dict):
+        values = []
+
+        for key in (
+            "brand_name",
+            "active_ingredient",
+            "active_ingredients",
+            "chemical_composition",
+            "ingredient",
+            "ingredients",
+        ):
+            value = medicine.get(key)
+
+            if isinstance(value, (list, tuple, set)):
+                values.extend(value)
+            elif value:
+                values.append(value)
+
+    else:
+        values = []
+
+    return {
+        normalized
+        for value in values
+        if (normalized := _normalize_medicine_name(value))
+    }
+
+
+def _get_interaction_pair(source_record: dict[str, Any]):
+    """Read an explicitly structured medicine pair from a source record."""
+    field_pairs = (
+        ("drug_a", "drug_b"),
+        ("drug1", "drug2"),
+        ("drug_1", "drug_2"),
+        ("medicine_a", "medicine_b"),
+        ("medicine_1", "medicine_2"),
+        ("ingredient_a", "ingredient_b"),
+        ("ingredient1", "ingredient2"),
+        ("drug_1_name", "drug_2_name"),
+        ("interacting_drug_1", "interacting_drug_2"),
+    )
+
+    for first_key, second_key in field_pairs:
+        first = _normalize_medicine_name(
+            source_record.get(first_key)
+        )
+        second = _normalize_medicine_name(
+            source_record.get(second_key)
+        )
+
+        if first and second:
+            return first, second
+
+    drugs = source_record.get("interacting_drugs")
+
+    if isinstance(drugs, list) and len(drugs) == 2:
+        first = _normalize_medicine_name(drugs[0])
+        second = _normalize_medicine_name(drugs[1])
+
+        if first and second:
+            return first, second
+
+    return None
+
+
+def find_interaction_matches(
+    medicines: Iterable[Any],
+    records: Iterable[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Match extracted medicine names against explicitly structured
+    source interaction pairs.
+
+    This performs reference matching only. It does not independently
+    assess clinical risk or generate severity classifications.
+    """
+    medicine_items = list(medicines)
+    reference_items = list(records)
+
+    normalized_medicines = {}
+
+    for medicine in medicine_items:
+        names = _get_medicine_ingredients(medicine)
+
+        for name in names:
+            normalized_medicines.setdefault(name, []).append(medicine)
+
+    matched_records = []
+    skipped_records = 0
+
+    for record in reference_items:
+        if not isinstance(record, dict):
+            skipped_records += 1
+            continue
+
+        source_record = record.get("source_record", {})
+
+        if not isinstance(source_record, dict):
+            skipped_records += 1
+            continue
+
+        pair = _get_interaction_pair(source_record)
+
+        if not pair:
+            skipped_records += 1
+            continue
+
+        first, second = pair
+
+        if first not in normalized_medicines:
+            continue
+
+        if second not in normalized_medicines:
+            continue
+
+        matched_records.append({
+            "record_key": record.get("record_key"),
+            "external_id": record.get("external_id"),
+            "medicine_a": first,
+            "medicine_b": second,
+            "source_title": record.get("title"),
+            "source_description": record.get("description"),
+            "source_classification": record.get(
+                "source_classification"
+            ),
+            "source_name": record.get("source_name"),
+            "source_url": record.get("source_url"),
+            "source_updated_at": record.get("source_updated_at"),
+            "review_status": record.get("review_status"),
+            "review_required": True,
+            "limitations": record.get("limitations", []),
+        })
+
+    return {
+        "status": (
+            "matches_found"
+            if matched_records
+            else "no_matching_reference_found"
+        ),
+        "matched_count": len(matched_records),
+        "skipped_unstructured_records": skipped_records,
+        "matches": matched_records,
+        "message": (
+            "Matching source records found. Their contents require "
+            "professional review; this is not a clinical assessment."
+            if matched_records
+            else
+            "No matching structured interaction reference was found. "
+            "This does not establish that the medicines have no interaction."
+        ),
+    }

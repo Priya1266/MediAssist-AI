@@ -45,8 +45,8 @@ def _field_row(label, value, label_style, value_style):
     ]
 
 
-def generate_report(report_data):
-    """Generate a PDF review report from an extraction report dictionary/model."""
+def generate_report(report_data, analysis_result=None):
+    """Generate extraction and optional source-match details in a PDF."""
     report_data = _as_dict(report_data)
 
     buffer = BytesIO()
@@ -377,6 +377,78 @@ def generate_report(report_data):
             elements.append(KeepTogether(block))
             elements.append(Spacer(1, 10))
 
+    # Optional source-data analysis summary (never a clinical assessment).
+    if isinstance(analysis_result, dict):
+        elements.append(Paragraph("Source Dataset Matching Summary", section_style))
+        summary_rows = [
+            _field_row("Workflow run", analysis_result.get("generated_at"), label_style, value_style),
+            _field_row("Medicine candidates", analysis_result.get("medicine_count"), label_style, value_style),
+            _field_row("Interaction reference matches", analysis_result.get("interaction_match_count"), label_style, value_style),
+            _field_row("Catalogue identity candidates", analysis_result.get("catalogue_match_count"), label_style, value_style),
+            _field_row("Candidates with source price", analysis_result.get("priced_candidate_count"), label_style, value_style),
+        ]
+        summary_table = Table(summary_rows, colWidths=[55 * mm, 110 * mm], hAlign="LEFT")
+        summary_table.setStyle(TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D0D7DE")),
+            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F2F6FA")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        elements.extend([summary_table, Spacer(1, 6)])
+        elements.append(Paragraph(safe_text(analysis_result.get("scope_note")), normal_style))
+
+        interaction_matches = (analysis_result.get("interaction_result") or {}).get("matches", [])
+        elements.append(Paragraph("Interaction Reference Records", section_style))
+        if interaction_matches:
+            for idx, item in enumerate(interaction_matches, start=1):
+                item = _as_dict(item)
+                details = [
+                    f"Record {idx}",
+                    f"Medicines / pair: {safe_text(item.get('drug_a') or item.get('medicine_a') or item.get('pair') or item.get('title') or 'Source match')}",
+                    f"Source: {safe_text(item.get('source_name') or item.get('source_title') or item.get('source') or 'Not provided')}",
+                    f"Source classification: {safe_text(item.get('source_classification') or 'Not provided by source')}",
+                    f"Description: {safe_text(item.get('description') or item.get('summary') or 'Not provided')}",
+                    f"URL: {safe_text(item.get('url') or item.get('source_url') or 'Not provided')}",
+                ]
+                elements.append(Paragraph("<br/>".join(details), normal_style))
+        else:
+            elements.append(Paragraph("No supported interaction-reference record was returned by the imported dataset. This does not establish that a combination is safe.", normal_style))
+
+        catalogue_matches = (analysis_result.get("catalogue_result") or {}).get("matches", [])
+        elements.append(Paragraph("Medicine Catalogue Identity Matches", section_style))
+        any_candidate = False
+        for item in catalogue_matches:
+            item = _as_dict(item)
+            candidates = item.get("candidates", [])
+            if not candidates:
+                continue
+            any_candidate = True
+            elements.append(Paragraph(f"Prescription entry: {safe_text(item.get('prescription_medicine'))}", normal_style))
+            for candidate in candidates:
+                candidate = _as_dict(candidate)
+                line = (
+                    f"Product: {safe_text(candidate.get('product_name') or candidate.get('brand_name'))}; "
+                    f"Composition: {safe_text(candidate.get('generic_name'))}; "
+                    f"Strength: {safe_text(candidate.get('strength'))}; "
+                    f"Form: {safe_text(candidate.get('dosage_form'))}; "
+                    f"Pack: {safe_text(candidate.get('pack_size'))}; "
+                    f"Source price: {safe_text(candidate.get('source_price'))}; "
+                    f"Price basis: {safe_text(candidate.get('price_basis'))}; "
+                    f"Source: {safe_text(candidate.get('source_name'))}; "
+                    f"Updated: {safe_text(candidate.get('source_updated_at'))}"
+                )
+                elements.append(Paragraph(line, normal_style))
+        if not any_candidate:
+            elements.append(Paragraph("No exact catalogue identity candidates were returned by the imported dataset.", normal_style))
+        elements.append(Paragraph(
+            "Catalogue matches are identity comparisons only. They are not proof of regulatory approval, "
+            "therapeutic equivalence, availability, or suitability, and must not be used to replace a medicine.",
+            normal_style,
+        ))
+
     # Report-level disclaimer
     disclaimer = report_data.get("disclaimer")
     if disclaimer:
@@ -395,168 +467,11 @@ def generate_report(report_data):
     )
     elements.append(
         Paragraph(
-            "This report organizes text only. It does not assess medicine "
-            "interactions, determine clinical severity, recommend dosages, "
-            "or suggest medicine substitutions.",
+            "This report may include imported source-data matches. It does not "
+            "independently assess medicine interactions, determine clinical severity, "
+            "recommend dosages, or approve medicine substitutions.",
             normal_style,
         )
-    )
-
-    doc.build(elements)
-    buffer.seek(0)
-    return buffer.getvalue()
-
-
-def generate_food_instruction_slip(report_data):
-    """
-    Generate a separate PDF containing only explicit food instructions
-    present in the reviewed extraction report. No interaction is inferred.
-    """
-    report_data = _as_dict(report_data)
-    medicines = report_data.get("medicines") or []
-
-    buffer = BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        rightMargin=15 * mm,
-        leftMargin=15 * mm,
-        topMargin=18 * mm,
-        bottomMargin=18 * mm,
-        title="MediAssist AI - Food Instruction Review Slip",
-        author="MediAssist AI",
-    )
-
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "FoodSlipTitle",
-        parent=styles["Title"],
-        fontName="Helvetica-Bold",
-        fontSize=17,
-        leading=22,
-        alignment=TA_CENTER,
-        textColor=colors.HexColor("#183B56"),
-        spaceAfter=10,
-    )
-    heading_style = ParagraphStyle(
-        "FoodSlipHeading",
-        parent=styles["Heading2"],
-        fontSize=11,
-        leading=14,
-        textColor=colors.HexColor("#183B56"),
-        spaceBefore=8,
-        spaceAfter=6,
-    )
-    body_style = ParagraphStyle(
-        "FoodSlipBody",
-        parent=styles["Normal"],
-        fontSize=9,
-        leading=13,
-        spaceAfter=6,
-    )
-    label_style = ParagraphStyle(
-        "FoodSlipLabel",
-        parent=styles["Normal"],
-        fontName="Helvetica-Bold",
-        fontSize=8,
-        leading=11,
-        textColor=colors.HexColor("#183B56"),
-    )
-    value_style = ParagraphStyle(
-        "FoodSlipValue",
-        parent=styles["Normal"],
-        fontSize=8,
-        leading=11,
-        splitLongWords=1,
-    )
-
-    elements = [
-        Paragraph("MediAssist AI - Food Instruction Review Slip", title_style),
-        Paragraph(
-            "A transcription of food-related instructions found in the "
-            "prescription or entered during manual review.",
-            body_style,
-        ),
-        Spacer(1, 8),
-    ]
-
-    explicit_items = []
-    for index, medicine in enumerate(medicines, start=1):
-        medicine = _as_dict(medicine)
-        instruction = str(medicine.get("food_instruction") or "").strip()
-        if instruction:
-            explicit_items.append((index, medicine, instruction))
-
-    if not explicit_items:
-        elements.append(
-            Paragraph(
-                "No explicit food instruction was available in the reviewed "
-                "medicine records.",
-                body_style,
-            )
-        )
-    else:
-        for index, medicine, instruction in explicit_items:
-            name = medicine.get("brand_name") or f"Medicine candidate {index}"
-            source_text = medicine.get("source_text")
-            rows = [
-                [
-                    Paragraph("<b>Medicine candidate</b>", label_style),
-                    Paragraph(safe_text(name), value_style),
-                ],
-                [
-                    Paragraph("<b>Extracted food instruction</b>", label_style),
-                    Paragraph(safe_text(instruction), value_style),
-                ],
-                [
-                    Paragraph("<b>Original source text</b>", label_style),
-                    Paragraph(safe_text(source_text), value_style),
-                ],
-                [
-                    Paragraph("<b>Review status</b>", label_style),
-                    Paragraph("Needs review", value_style),
-                ],
-            ]
-            table = Table(rows, colWidths=[48 * mm, 117 * mm], hAlign="LEFT")
-            table.setStyle(
-                TableStyle(
-                    [
-                        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D0D7DE")),
-                        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F2F6FA")),
-                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                        ("TOPPADDING", (0, 0), (-1, -1), 6),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                    ]
-                )
-            )
-            elements.extend(
-                [
-                    Paragraph(f"Entry {index}", heading_style),
-                    table,
-                    Spacer(1, 10),
-                ]
-            )
-
-    elements.extend(
-        [
-            Spacer(1, 10),
-            Paragraph(
-                "<b>Important:</b> This slip only reproduces text explicitly "
-                "recorded in the prescription or entered during review. "
-                "It does not identify food-drug interactions, decide whether "
-                "an instruction is medically appropriate, or provide dietary "
-                "or medication advice. Confirm unclear instructions with a "
-                "qualified doctor or pharmacist.",
-                body_style,
-            ),
-            Paragraph(
-                "All entries remain unverified until checked against the "
-                "original prescription.",
-                body_style,
-            ),
-        ]
     )
 
     doc.build(elements)
