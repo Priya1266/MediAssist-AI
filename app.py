@@ -4,6 +4,98 @@ from datetime import datetime
 
 import streamlit as st
 
+
+def _normalize_catalogue_value(value):
+    """Normalize source-provided identity fields for conservative exact matching."""
+    if value is None:
+        return ""
+    return " ".join(
+        "".join(ch if ch.isalnum() else " " for ch in str(value).casefold()).split()
+    )
+
+
+def _find_catalogue_identity_matches(medicines, catalogue_records):
+    """Return catalogue records with exact composition, strength and form matches.
+
+    This is a source-data identity comparison only, not a substitution decision.
+    """
+    matches = []
+    skipped = 0
+
+    for medicine in medicines:
+        if not isinstance(medicine, dict):
+            skipped += 1
+            continue
+
+        ingredients = medicine.get("active_ingredients") or []
+        if not ingredients and medicine.get("active_ingredient"):
+            ingredients = [medicine.get("active_ingredient")]
+        if not ingredients and medicine.get("generic_name"):
+            ingredients = [medicine.get("generic_name")]
+
+        composition = _normalize_catalogue_value(" ".join(str(x) for x in ingredients if x))
+        strength = _normalize_catalogue_value(medicine.get("strength"))
+        dosage_form = _normalize_catalogue_value(medicine.get("dosage_form"))
+
+        if not composition or not strength or not dosage_form:
+            skipped += 1
+            continue
+
+        medicine_brand = _normalize_catalogue_value(medicine.get("brand_name"))
+        candidate_records = []
+        for record in catalogue_records:
+            if not isinstance(record, dict):
+                continue
+            record_composition = _normalize_catalogue_value(
+                record.get("generic_name") or record.get("active_ingredient")
+                or record.get("composition")
+            )
+            record_strength = _normalize_catalogue_value(record.get("strength"))
+            record_form = _normalize_catalogue_value(
+                record.get("dosage_form") or record.get("form")
+            )
+            if (record_composition == composition and record_strength == strength
+                    and record_form == dosage_form):
+                record_brand = _normalize_catalogue_value(
+                    record.get("brand_name") or record.get("product_name")
+                )
+                if medicine_brand and record_brand == medicine_brand:
+                    continue
+                original = record.get("original_record") or {}
+                if not isinstance(original, dict):
+                    original = {}
+                price = next((
+                    record.get(key) if record.get(key) not in (None, "") else original.get(key)
+                    for key in ("price", "mrp", "unit_price", "selling_price", "price_inr", "cost")
+                    if record.get(key) not in (None, "") or original.get(key) not in (None, "")
+                ), None)
+                candidate_records.append({
+                    "product_name": record.get("product_name"),
+                    "brand_name": record.get("brand_name"),
+                    "generic_name": record.get("generic_name") or record.get("active_ingredient") or record.get("composition"),
+                    "strength": record.get("strength"),
+                    "dosage_form": record.get("dosage_form") or record.get("form"),
+                    "manufacturer": record.get("manufacturer"),
+                    "pack_size": record.get("pack_size"),
+                    "source_price": price,
+                    "price_basis": original.get("price_basis") or original.get("price_unit") or "As supplied by source",
+                    "product_code": record.get("product_code"),
+                    "source_name": record.get("source_name"),
+                    "source_url": record.get("source_url"),
+                    "source_updated_at": record.get("source_updated_at"),
+                    "review_status": record.get("review_status"),
+                })
+
+        matches.append({
+            "prescription_medicine": medicine.get("brand_name") or medicine.get("active_ingredient") or "Unnamed medicine",
+            "composition": composition,
+            "strength": medicine.get("strength"),
+            "dosage_form": medicine.get("dosage_form"),
+            "candidates": candidate_records,
+        })
+
+    return {"matches": matches, "skipped_incomplete": skipped}
+
 from agent.agent import (
     answer_general_question,
     process_prescription_text,
@@ -24,6 +116,7 @@ from services.reference_registry import (
     source_catalogue_status,
     validate_records_for_purpose,
     find_duplicate_conflicts,
+    find_interaction_matches,
 )
 from services.pmbi_catalogue import (
     parse_catalogue_bytes,
@@ -41,6 +134,32 @@ from services.medicine_catalogue import (
     export_medicine_catalogue_json,
     search_medicine_records,
 )
+
+
+def run_prescription_analysis(report, interaction_records, catalogue_records):
+    """Orchestrate source-data matching; this function makes no clinical decisions."""
+    medicines = report.get("medicines", []) if isinstance(report, dict) else []
+    interaction_result = find_interaction_matches(medicines, interaction_records)
+    catalogue_result = _find_catalogue_identity_matches(medicines, catalogue_records)
+    candidate_count = sum(
+        len(item.get("candidates", [])) for item in catalogue_result.get("matches", [])
+    )
+    priced_count = sum(
+        1
+        for item in catalogue_result.get("matches", [])
+        for candidate in item.get("candidates", [])
+        if candidate.get("source_price") not in (None, "")
+    )
+    return {
+        "medicine_count": len(medicines),
+        "interaction_match_count": interaction_result.get("matched_count", len(interaction_result.get("matches", []))),
+        "catalogue_match_count": candidate_count,
+        "priced_candidate_count": priced_count,
+        "interaction_result": interaction_result,
+        "catalogue_result": catalogue_result,
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "scope_note": "Source-data matching only. No diagnosis, clinical severity, contraindication assessment, or substitution approval is produced.",
+    }
 
 st.set_page_config(
     page_title="MediAssist AI",
@@ -115,6 +234,7 @@ DEFAULTS = {
     "extracted_text": "",
     "verified_text": "",
     "extraction_report": None,
+    "analysis_result": None,
     "editor_id": str(uuid.uuid4()),
     "last_upload_signature": None,
     "extraction_method": "",
@@ -644,6 +764,7 @@ elif page == "Prescription Reader":
                     )
 
                 st.session_state.extraction_report = report
+                st.session_state.analysis_result = None
                 st.session_state.reference_sources = result.get(
                     "reference_sources", []
                 )
@@ -848,6 +969,7 @@ elif page == "Prescription Reader":
                 report_data["medicines"] = edited_medicines
 
                 st.session_state.extraction_report = report_data
+                st.session_state.analysis_result = None
 
                 st.success(
                     "Corrected medicine details saved."
@@ -856,8 +978,218 @@ elif page == "Prescription Reader":
                 st.rerun()
 
             st.divider()
+            st.subheader("Complete Agent Analysis")
+            st.write(
+                "Run the extraction results through the imported interaction-reference "
+                "and medicine-catalogue datasets in one workflow."
+            )
+            st.caption(
+                "This is a data-matching demonstration, not a medical decision system. "
+                "It does not diagnose, determine clinical severity, assess patient-specific "
+                "contraindications, or approve medicine substitutions."
+            )
+            if st.button("Run Complete Analysis", type="primary", use_container_width=True):
+                try:
+                    interaction_records_for_run = [
+                        item for item in st.session_state.reference_dataset_records
+                        if item.get("dataset_purpose") == "interaction_reference"
+                    ]
+                    st.session_state.analysis_result = run_prescription_analysis(
+                        st.session_state.extraction_report,
+                        interaction_records_for_run,
+                        st.session_state.medicine_catalogue_records,
+                    )
+                    st.success("Analysis workflow completed. Review the source matches below.")
+                except Exception as error:
+                    st.session_state.analysis_result = None
+                    st.error(f"Analysis workflow failed: {error}")
 
-            st.subheader("Step 5 - Download PDF Report")
+            analysis_result = st.session_state.get("analysis_result")
+            if analysis_result:
+                a1, a2, a3, a4 = st.columns(4)
+                a1.metric("Medicine candidates", analysis_result["medicine_count"])
+                a2.metric("Interaction reference matches", analysis_result["interaction_match_count"])
+                a3.metric("Catalogue identity matches", analysis_result["catalogue_match_count"])
+                a4.metric("Candidates with source price", analysis_result["priced_candidate_count"])
+                st.caption(f"Workflow run: {analysis_result['generated_at']}")
+                st.info(analysis_result["scope_note"])
+                st.caption(
+                    "A missing match means only that the imported dataset did not return "
+                    "a supported match; it does not establish safety or non-availability."
+                )
+
+            st.divider()
+            st.subheader("Step 5 - Interaction Reference Matching")
+
+            st.caption(
+                "Matches reviewed medicine names and ingredients against explicitly "
+                "structured imported reference pairs. Results are source lookups, "
+                "not clinical assessments."
+            )
+
+            interaction_records = [
+                item
+                for item in st.session_state.reference_dataset_records
+                if item.get("dataset_purpose") == "interaction_reference"
+            ]
+
+            if not interaction_records:
+                st.info(
+                    "No interaction reference dataset has been imported. "
+                    "Import a dataset from the Medicine References page."
+                )
+            else:
+                try:
+                    interaction_result = find_interaction_matches(
+                        report_data.get("medicines", []),
+                        interaction_records,
+                    )
+
+                    st.metric(
+                        "Matching reference records",
+                        interaction_result["matched_count"],
+                    )
+
+                    if interaction_result["matches"]:
+                        st.warning(
+                            "Reference matches were found. Their clinical "
+                            "significance has not been assessed."
+                        )
+
+                        for index, match in enumerate(
+                            interaction_result["matches"], start=1
+                        ):
+                            with st.expander(
+                                f"Reference match {index}: "
+                                f"{match['medicine_a']} + {match['medicine_b']}"
+                            ):
+                                st.write(
+                                    "**Source title:**",
+                                    match.get("source_title") or "Not supplied",
+                                )
+                                st.write(
+                                    "**Source description:**",
+                                    match.get("source_description") or "Not supplied",
+                                )
+                                st.write(
+                                    "**Source classification:**",
+                                    match.get("source_classification") or "Not supplied",
+                                )
+                                st.write(
+                                    "**Source:**",
+                                    match.get("source_name") or "Unknown",
+                                )
+                                st.write(
+                                    "**Reference ID:**",
+                                    match.get("external_id") or "Not supplied",
+                                )
+
+                                if match.get("source_url"):
+                                    st.markdown(
+                                        f"[Open source reference]({match['source_url']})"
+                                    )
+
+                                st.caption(
+                                    "Source information only. Professional review "
+                                    "is required; no severity or patient-specific "
+                                    "risk has been determined."
+                                )
+                    else:
+                        st.info(interaction_result["message"])
+
+                    if interaction_result["skipped_unstructured_records"]:
+                        st.warning(
+                            f"{interaction_result['skipped_unstructured_records']} "
+                            "reference record(s) could not be matched because "
+                            "they did not contain a recognized structured medicine pair."
+                        )
+
+                except Exception as error:
+                    st.error(
+                        f"Interaction reference matching failed: {error}"
+                    )
+
+            st.divider()
+            st.subheader("Step 6 - Generic Catalogue Identity Matches")
+            st.caption(
+                "Shows catalogue entries only when source-provided composition, "
+                "strength and dosage form match exactly. Source-provided price fields "
+                "are displayed for comparison when available; they are not live prices. "
+                "These are unverified catalogue candidates, not approved substitutes."
+            )
+
+            medicine_catalogue_records = st.session_state.medicine_catalogue_records
+            if not medicine_catalogue_records:
+                st.info(
+                    "No medicine catalogue has been imported. Import a catalogue "
+                    "from the Medicine Catalogue page to enable identity matching."
+                )
+            else:
+                try:
+                    catalogue_result = _find_catalogue_identity_matches(
+                        report_data.get("medicines", []),
+                        medicine_catalogue_records,
+                    )
+                    candidate_count = sum(
+                        len(item["candidates"]) for item in catalogue_result["matches"]
+                    )
+                    st.metric("Exact catalogue identity matches", candidate_count)
+
+                    for item in catalogue_result["matches"]:
+                        with st.expander(
+                            f"{item['prescription_medicine']} — "
+                            f"{item['strength'] or 'Strength unavailable'}"
+                        ):
+                            st.write("**Composition compared:**", item["composition"])
+                            st.write("**Strength:**", item["strength"])
+                            st.write("**Dosage form:**", item["dosage_form"])
+                            if item["candidates"]:
+                                st.dataframe(item["candidates"], use_container_width=True, hide_index=True)
+                                priced = []
+                                for candidate in item["candidates"]:
+                                    raw_price = candidate.get("source_price")
+                                    try:
+                                        numeric_price = float(str(raw_price).replace(",", "").replace("₹", "").strip())
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if numeric_price >= 0:
+                                        priced.append((numeric_price, candidate))
+                                if priced:
+                                    lowest_price, lowest_candidate = min(priced, key=lambda pair: pair[0])
+                                    st.info(
+                                        f"Lowest source-listed price among these exact identity matches: "
+                                        f"₹{lowest_price:.2f} — "
+                                        f"{lowest_candidate.get('product_name') or lowest_candidate.get('brand_name') or 'Catalogue entry'}. "
+                                        "Compare pack sizes and price basis before interpreting this figure."
+                                    )
+                                else:
+                                    st.caption(
+                                        "No usable source price was supplied for these records; "
+                                        "price comparison is unavailable."
+                                    )
+                            else:
+                                st.info(
+                                    "No exact catalogue identity match was found. "
+                                    "This does not establish that no alternative exists."
+                                )
+
+                    if catalogue_result["skipped_incomplete"]:
+                        st.warning(
+                            f"{catalogue_result['skipped_incomplete']} medicine "
+                            "candidate(s) lacked composition, strength or dosage form "
+                            "and were not compared."
+                        )
+                    st.warning(
+                        "Do not use this list to change or replace a medicine. "
+                        "A pharmacist or prescriber must verify product equivalence, "
+                        "availability, suitability and current official information."
+                    )
+                except Exception as error:
+                    st.error(f"Catalogue identity matching failed: {error}")
+
+            st.divider()
+
+            st.subheader("Step 7 - Download PDF Report")
 
             st.write(
                 "Generate a downloadable report containing "
@@ -886,7 +1218,7 @@ elif page == "Prescription Reader":
                 )
 
             st.divider()
-            st.subheader("Step 6 - Food Instruction Review Slip")
+            st.subheader("Step 7 - Food Instruction Review Slip")
 
             food_instruction_count = sum(
                 1
