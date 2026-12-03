@@ -1,8 +1,11 @@
-"""Non-clinical reference dataset registry for MediAssist AI.
+"""Reference dataset registry for MediAssist AI.
 
-Imports, validates and audits reference records.
-Does not match patient medicines, interpret interactions,
-classify clinical severity or recommend substitutions.
+Imports, validates and audits reference records, and performs
+conservative exact matching against structured interaction pairs.
+
+Interaction severity is displayed only when explicitly supplied by
+the source. This module does not independently determine clinical risk,
+recommend substitutions, or provide patient-specific medical advice.
 """
 
 from __future__ import annotations
@@ -584,6 +587,87 @@ def _get_interaction_pair(source_record: dict[str, Any]):
     return None
 
 
+def _get_source_severity(
+    source_record: dict[str, Any],
+    normalized_record: dict[str, Any],
+) -> dict[str, Optional[str]]:
+    """Read an explicit source severity without inferring clinical risk.
+
+    Recognized source labels are normalized for display:
+      mild/minor -> Mild
+      moderate   -> Moderate
+      severe/major -> Severe
+
+    Unknown labels remain Unclassified. Terms such as "contraindicated",
+    "high", or free-text descriptions are deliberately not guessed into
+    a severity category.
+    """
+    severity_fields = (
+        "severity",
+        "severity_level",
+        "interaction_severity",
+        "risk_severity",
+        "clinical_severity",
+    )
+
+    raw_value = None
+    source_field = None
+
+    for field in severity_fields:
+        value = source_record.get(field)
+        cleaned = _clean(value)
+        if cleaned:
+            raw_value = cleaned
+            source_field = field
+            break
+
+    # Some datasets store their explicit severity in a generic
+    # source_classification/classification field.
+    if not raw_value:
+        raw_value = _clean(
+            source_record.get("source_classification")
+            or source_record.get("classification")
+            or normalized_record.get("source_classification")
+        )
+        if raw_value:
+            source_field = "source_classification"
+
+    if not raw_value:
+        return {
+            "severity": "Unclassified",
+            "source_severity": None,
+            "severity_source_field": None,
+            "severity_basis": "No explicit severity supplied by source.",
+        }
+
+    label = " ".join(
+        "".join(
+            char if char.isalnum() else " "
+            for char in raw_value.casefold()
+        ).split()
+    )
+
+    severity_aliases = {
+        "mild": "Mild",
+        "minor": "Mild",
+        "moderate": "Moderate",
+        "severe": "Severe",
+        "major": "Severe",
+    }
+    mapped = severity_aliases.get(label)
+
+    return {
+        "severity": mapped or "Unclassified",
+        "source_severity": raw_value,
+        "severity_source_field": source_field,
+        "severity_basis": (
+            "Normalized from an explicit source classification."
+            if mapped
+            else "Source classification is present but is not a recognized severity label."
+        ),
+    }
+
+
 def find_interaction_matches(
     medicines: Iterable[Any],
     records: Iterable[dict[str, Any]],
@@ -592,8 +676,9 @@ def find_interaction_matches(
     Match extracted medicine names against explicitly structured
     source interaction pairs.
 
-    This performs reference matching only. It does not independently
-    assess clinical risk or generate severity classifications.
+    Severity is normalized only from an explicit source label. This
+    function does not independently assess clinical risk or infer a
+    classification from medicine names or descriptions.
     """
     medicine_items = list(medicines)
     reference_items = list(records)
@@ -634,6 +719,8 @@ def find_interaction_matches(
         if second not in normalized_medicines:
             continue
 
+        severity_data = _get_source_severity(source_record, record)
+
         matched_records.append({
             "record_key": record.get("record_key"),
             "external_id": record.get("external_id"),
@@ -644,6 +731,10 @@ def find_interaction_matches(
             "source_classification": record.get(
                 "source_classification"
             ),
+            "severity": severity_data["severity"],
+            "source_severity": severity_data["source_severity"],
+            "severity_source_field": severity_data["severity_source_field"],
+            "severity_basis": severity_data["severity_basis"],
             "source_name": record.get("source_name"),
             "source_url": record.get("source_url"),
             "source_updated_at": record.get("source_updated_at"),
@@ -662,8 +753,9 @@ def find_interaction_matches(
         "skipped_unstructured_records": skipped_records,
         "matches": matched_records,
         "message": (
-            "Matching source records found. Their contents require "
-            "professional review; this is not a clinical assessment."
+            "Matching source records found. Severity is shown only when "
+            "explicitly provided by the source. Professional review is "
+            "required; this is not an independent clinical assessment."
             if matched_records
             else
             "No matching structured interaction reference was found. "

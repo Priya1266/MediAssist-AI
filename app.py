@@ -14,6 +14,42 @@ def _normalize_catalogue_value(value):
     )
 
 
+def _source_severity_label(match):
+    """Return a normalized label only when the imported source explicitly supplies one."""
+    candidates = [
+        match.get("severity_level"),
+        match.get("severity"),
+        match.get("interaction_severity"),
+        match.get("risk_level"),
+        match.get("source_classification"),
+    ]
+    source_record = match.get("source_record")
+    if isinstance(source_record, dict):
+        candidates.extend([
+            source_record.get("severity_level"),
+            source_record.get("severity"),
+            source_record.get("interaction_severity"),
+            source_record.get("risk_level"),
+            source_record.get("clinical_significance"),
+            source_record.get("source_classification"),
+            source_record.get("classification"),
+        ])
+
+    for raw in candidates:
+        if raw is None:
+            continue
+        value = str(raw).strip().casefold().replace("_", " ").replace("-", " ")
+        if not value:
+            continue
+        if value in {"mild", "minor", "low", "low severity"}:
+            return "Mild", str(raw)
+        if value in {"moderate", "medium", "moderate severity"}:
+            return "Moderate", str(raw)
+        if value in {"severe", "major", "high", "high severity", "contraindicated"}:
+            return "Severe", str(raw)
+    return "Unclassified", None
+
+
 def _find_catalogue_identity_matches(medicines, catalogue_records):
     """Return catalogue records with exact composition, strength and form matches.
 
@@ -66,7 +102,7 @@ def _find_catalogue_identity_matches(medicines, catalogue_records):
                     original = {}
                 price = next((
                     record.get(key) if record.get(key) not in (None, "") else original.get(key)
-                    for key in ("price", "mrp", "unit_price", "selling_price", "price_inr", "cost")
+                    for key in ("price", "mrp", "unit_price", "selling_price", "price_inr", "cost", "published_price")
                     if record.get(key) not in (None, "") or original.get(key) not in (None, "")
                 ), None)
                 candidate_records.append({
@@ -77,11 +113,23 @@ def _find_catalogue_identity_matches(medicines, catalogue_records):
                     "dosage_form": record.get("dosage_form") or record.get("form"),
                     "manufacturer": record.get("manufacturer"),
                     "pack_size": record.get("pack_size"),
+                    "regulatory_authority": record.get("regulatory_authority") or original.get("regulatory_authority"),
+                    "approval_status_source": record.get("approval_status") or original.get("approval_status"),
+                    "approval_reference": record.get("approval_reference") or original.get("approval_reference") or record.get("license_number") or original.get("license_number"),
+                    "approval_source_url": record.get("approval_source_url") or original.get("approval_source_url"),
+                    "approval_evidence_status": (
+                        "Source evidence supplied; verification required"
+                        if any((record.get(key) or original.get(key)) for key in (
+                            "approval_status", "approval_reference", "license_number",
+                            "approval_source_url", "regulatory_authority"
+                        ))
+                        else "No approval evidence supplied"
+                    ),
                     "source_price": price,
-                    "price_basis": original.get("price_basis") or original.get("price_unit") or "As supplied by source",
+                    "price_basis": record.get("price_basis") or original.get("price_basis") or original.get("price_unit") or "As supplied by source",
                     "product_code": record.get("product_code"),
                     "source_name": record.get("source_name"),
-                    "source_url": record.get("source_url"),
+                    "source_url": record.get("source_url") or record.get("source_evidence_url"),
                     "source_updated_at": record.get("source_updated_at"),
                     "review_status": record.get("review_status"),
                 })
@@ -106,7 +154,7 @@ from services.report_generator import (
     generate_report,
     generate_food_instruction_slip,
 )
-from services.safety import classify_request
+from services.safety import classify_request, assess_patient_profile_evidence
 from services.medicine_reference import get_reference_source_catalogue
 from services.reference_registry import (
     parse_dataset_bytes,
@@ -136,13 +184,28 @@ from services.medicine_catalogue import (
 )
 
 
-def run_prescription_analysis(report, interaction_records, catalogue_records):
-    """Orchestrate source-data matching; this function makes no clinical decisions."""
+def run_prescription_analysis(
+    report,
+    interaction_records,
+    catalogue_records,
+    pmbi_records=None,
+):
+    """Run source matching and aggregate explicit profile evidence only."""
     medicines = report.get("medicines", []) if isinstance(report, dict) else []
+    pmbi_records = pmbi_records or []
+
     interaction_result = find_interaction_matches(medicines, interaction_records)
-    catalogue_result = _find_catalogue_identity_matches(medicines, catalogue_records)
+
+    # Combine medicine catalogue and PMBI source records. PMBI rows remain
+    # source listings and are never treated as approved or interchangeable.
+    combined_catalogue_records = list(catalogue_records or []) + list(pmbi_records)
+    catalogue_result = _find_catalogue_identity_matches(
+        medicines, combined_catalogue_records
+    )
+
     candidate_count = sum(
-        len(item.get("candidates", [])) for item in catalogue_result.get("matches", [])
+        len(item.get("candidates", []))
+        for item in catalogue_result.get("matches", [])
     )
     priced_count = sum(
         1
@@ -150,16 +213,52 @@ def run_prescription_analysis(report, interaction_records, catalogue_records):
         for candidate in item.get("candidates", [])
         if candidate.get("source_price") not in (None, "")
     )
+
+    profile = report.get("patient_profile") if isinstance(report, dict) else None
+    profile = profile if isinstance(profile, dict) else {}
+
+    # Only accept explicit profile finding objects included in imported source
+    # records. Do not infer a clinical rule from general descriptions.
+    profile_source_findings = []
+    for record in list(interaction_records or []) + list(pmbi_records):
+        if not isinstance(record, dict):
+            continue
+        source_record = record.get("source_record") or record.get("original_record") or {}
+        if not isinstance(source_record, dict):
+            continue
+        if source_record.get("profile_field") and source_record.get("finding_status"):
+            finding = dict(source_record)
+            finding.setdefault("source_name", record.get("source_name"))
+            finding.setdefault("source_url", record.get("source_url"))
+            finding.setdefault("source_reference_id", record.get("external_id") or record.get("product_code"))
+            profile_source_findings.append(finding)
+
+    profile_findings = assess_patient_profile_evidence(
+        profile, profile_source_findings
+    ) if profile else []
+
     return {
         "medicine_count": len(medicines),
-        "interaction_match_count": interaction_result.get("matched_count", len(interaction_result.get("matches", []))),
+        "interaction_match_count": interaction_result.get(
+            "matched_count", len(interaction_result.get("matches", []))
+        ),
         "catalogue_match_count": candidate_count,
         "priced_candidate_count": priced_count,
         "interaction_result": interaction_result,
         "catalogue_result": catalogue_result,
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "scope_note": "Source-data matching only. No diagnosis, clinical severity, contraindication assessment, or substitution approval is produced.",
+        "patient_profile_context": profile or None,
+        "patient_profile_findings": profile_findings,
+        "profile_evidence_count": len(profile_source_findings),
+        "scope_note": (
+            "Source-evidence review only. Interaction labels are shown only when "
+            "supplied by imported sources. Patient-profile findings are aggregated "
+            "only from explicitly structured source evidence; missing evidence is "
+            "not interpreted as absence of risk. Catalogue matches are identity "
+            "comparisons, not approval or substitution decisions."
+        ),
     }
+
 
 st.set_page_config(
     page_title="MediAssist AI",
@@ -476,9 +575,10 @@ if page == "Dashboard":
 
     st.warning(
         "MediAssist AI is an information organization prototype. "
-        "It does not diagnose, prescribe, assess medicine interactions, "
-        "rank clinical severity or recommend generic substitutions. "
-        "All extracted information requires professional verification."
+        "It displays source-provided interaction classifications when available, "
+        "but does not independently validate clinical severity or calculate "
+        "patient-specific risk. Catalogue identity matches are not approval or "
+        "interchangeability determinations. All results require professional review."
     )
 elif page == "Prescription Reader":
 
@@ -984,9 +1084,9 @@ elif page == "Prescription Reader":
                 "and medicine-catalogue datasets in one workflow."
             )
             st.caption(
-                "This is a data-matching demonstration, not a medical decision system. "
-                "It does not diagnose, determine clinical severity, assess patient-specific "
-                "contraindications, or approve medicine substitutions."
+                "This is a source-evidence review prototype. Severity is shown only when "
+                "the imported source explicitly supplies a recognized label. Patient-profile "
+                "fields are displayed as context, not interpreted into clinical decisions."
             )
             if st.button("Run Complete Analysis", type="primary", use_container_width=True):
                 try:
@@ -998,6 +1098,7 @@ elif page == "Prescription Reader":
                         st.session_state.extraction_report,
                         interaction_records_for_run,
                         st.session_state.medicine_catalogue_records,
+                        st.session_state.pmbi_catalogue_records,
                     )
                     st.success("Analysis workflow completed. Review the source matches below.")
                 except Exception as error:
@@ -1013,6 +1114,37 @@ elif page == "Prescription Reader":
                 a4.metric("Candidates with source price", analysis_result["priced_candidate_count"])
                 st.caption(f"Workflow run: {analysis_result['generated_at']}")
                 st.info(analysis_result["scope_note"])
+                profile_context = analysis_result.get("patient_profile_context")
+                if profile_context:
+                    with st.expander("Patient-profile evidence review"):
+                        st.json(profile_context)
+                        findings = analysis_result.get("patient_profile_findings", [])
+                        if findings:
+                            st.dataframe(
+                                [
+                                    {
+                                        "Profile field": item.get("profile_field"),
+                                        "Evidence status": item.get("finding_status"),
+                                        "Explanation": item.get("explanation"),
+                                        "Professional review required": item.get("requires_professional_review"),
+                                    }
+                                    for item in findings
+                                ],
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                            st.caption(
+                                f"Explicit structured source findings supplied: "
+                                f"{analysis_result.get('profile_evidence_count', 0)}. "
+                                "A source's lack of a warning is not proof of safety."
+                            )
+                        else:
+                            st.warning(
+                                "No structured profile-specific source findings were imported. "
+                                "All profile fields remain not assessed; no clinical conclusion is made."
+                            )
+                else:
+                    st.caption("No patient profile was supplied for this analysis run.")
                 st.caption(
                     "A missing match means only that the imported dataset did not return "
                     "a supported match; it does not establish safety or non-availability."
@@ -1052,8 +1184,9 @@ elif page == "Prescription Reader":
 
                     if interaction_result["matches"]:
                         st.warning(
-                            "Reference matches were found. Their clinical "
-                            "significance has not been assessed."
+                            "Reference matches were found. Severity labels below are "
+                            "normalized from source-provided classifications only; "
+                            "they are not an independent clinical assessment."
                         )
 
                         for index, match in enumerate(
@@ -1071,9 +1204,11 @@ elif page == "Prescription Reader":
                                     "**Source description:**",
                                     match.get("source_description") or "Not supplied",
                                 )
+                                severity_label, raw_severity = _source_severity_label(match)
+                                st.write("**Source-backed severity label:**", severity_label)
                                 st.write(
-                                    "**Source classification:**",
-                                    match.get("source_classification") or "Not supplied",
+                                    "**Original source classification:**",
+                                    raw_severity or match.get("source_classification") or "Not supplied",
                                 )
                                 st.write(
                                     "**Source:**",
@@ -1090,9 +1225,10 @@ elif page == "Prescription Reader":
                                     )
 
                                 st.caption(
-                                    "Source information only. Professional review "
-                                    "is required; no severity or patient-specific "
-                                    "risk has been determined."
+                                    "The displayed category is a conservative label mapping "
+                                    "of the source's own wording. If no recognized source label "
+                                    "exists, the result remains Unclassified. Professional review "
+                                    "is required; patient-specific risk is not calculated."
                                 )
                     else:
                         st.info(interaction_result["message"])
@@ -1115,7 +1251,9 @@ elif page == "Prescription Reader":
                 "Shows catalogue entries only when source-provided composition, "
                 "strength and dosage form match exactly. Source-provided price fields "
                 "are displayed for comparison when available; they are not live prices. "
-                "These are unverified catalogue candidates, not approved substitutes."
+                "Regulatory evidence fields are displayed when supplied by the catalogue; "
+                "they are not independently verified here. These are identity matches, "
+                "not approved or interchangeable substitutes."
             )
 
             medicine_catalogue_records = st.session_state.medicine_catalogue_records
@@ -2391,4 +2529,4 @@ elif page == "About":
 
     st.caption(
         "MediAssist AI | Prescription Understanding and Organization"
-    )        
+    ) 

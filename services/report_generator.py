@@ -400,6 +400,32 @@ def generate_report(report_data, analysis_result=None):
         elements.extend([summary_table, Spacer(1, 6)])
         elements.append(Paragraph(safe_text(analysis_result.get("scope_note")), normal_style))
 
+        profile_findings = analysis_result.get("patient_profile_findings") or []
+        if profile_findings:
+            elements.append(Paragraph("Patient-Profile Source Evidence Review", section_style))
+            for finding in profile_findings:
+                finding = _as_dict(finding)
+                heading = (
+                    f"<b>{safe_text(finding.get('profile_field'))}: "
+                    f"{safe_text(finding.get('finding_status'))}</b>"
+                )
+                elements.append(Paragraph(heading, normal_style))
+                elements.append(Paragraph(safe_text(finding.get("explanation")), normal_style))
+                for evidence in finding.get("evidence") or []:
+                    evidence = _as_dict(evidence)
+                    evidence_line = (
+                        f"Source: {safe_text(evidence.get('source_name'))}; "
+                        f"Reference: {safe_text(evidence.get('source_reference_id'))}; "
+                        f"Classification: {safe_text(evidence.get('source_classification'))}; "
+                        f"URL: {safe_text(evidence.get('source_url'))}"
+                    )
+                    elements.append(Paragraph(evidence_line, normal_style))
+            elements.append(Paragraph(
+                "No warning found in a supplied source is not proof of safety. "
+                "Unassessed or incomplete evidence must not be interpreted as a negative clinical finding.",
+                normal_style,
+            ))
+
         interaction_matches = (analysis_result.get("interaction_result") or {}).get("matches", [])
         elements.append(Paragraph("Interaction Reference Records", section_style))
         if interaction_matches:
@@ -506,3 +532,160 @@ if __name__ == "__main__":
     with open("sample_review_report.pdf", "wb") as output:
         output.write(pdf)
     print("Created sample_review_report.pdf")
+
+
+def generate_food_instruction_slip(report_data):
+    """
+    Generate a separate PDF containing only explicit food instructions
+    present in the reviewed extraction report. No interaction is inferred.
+    """
+    report_data = _as_dict(report_data)
+    medicines = report_data.get("medicines") or []
+
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=15 * mm,
+        leftMargin=15 * mm,
+        topMargin=18 * mm,
+        bottomMargin=18 * mm,
+        title="MediAssist AI - Food Instruction Review Slip",
+        author="MediAssist AI",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "FoodSlipTitle",
+        parent=styles["Title"],
+        fontName="Helvetica-Bold",
+        fontSize=17,
+        leading=22,
+        alignment=TA_CENTER,
+        textColor=colors.HexColor("#183B56"),
+        spaceAfter=10,
+    )
+    heading_style = ParagraphStyle(
+        "FoodSlipHeading",
+        parent=styles["Heading2"],
+        fontSize=11,
+        leading=14,
+        textColor=colors.HexColor("#183B56"),
+        spaceBefore=8,
+        spaceAfter=6,
+    )
+    body_style = ParagraphStyle(
+        "FoodSlipBody",
+        parent=styles["Normal"],
+        fontSize=9,
+        leading=13,
+        spaceAfter=6,
+    )
+    label_style = ParagraphStyle(
+        "FoodSlipLabel",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor("#183B56"),
+    )
+    value_style = ParagraphStyle(
+        "FoodSlipValue",
+        parent=styles["Normal"],
+        fontSize=8,
+        leading=11,
+        splitLongWords=1,
+    )
+
+    elements = [
+        Paragraph("MediAssist AI - Food Instruction Review Slip", title_style),
+        Paragraph(
+            "A transcription of food-related instructions found in the "
+            "prescription or entered during manual review.",
+            body_style,
+        ),
+        Spacer(1, 8),
+    ]
+
+    explicit_items = []
+    for index, medicine in enumerate(medicines, start=1):
+        medicine = _as_dict(medicine)
+        instruction = str(medicine.get("food_instruction") or "").strip()
+        if instruction:
+            explicit_items.append((index, medicine, instruction))
+
+    if not explicit_items:
+        elements.append(
+            Paragraph(
+                "No explicit food instruction was available in the reviewed "
+                "medicine records.",
+                body_style,
+            )
+        )
+    else:
+        for index, medicine, instruction in explicit_items:
+            name = medicine.get("brand_name") or f"Medicine candidate {index}"
+            source_text = medicine.get("source_text")
+            rows = [
+                [
+                    Paragraph("<b>Medicine candidate</b>", label_style),
+                    Paragraph(safe_text(name), value_style),
+                ],
+                [
+                    Paragraph("<b>Extracted food instruction</b>", label_style),
+                    Paragraph(safe_text(instruction), value_style),
+                ],
+                [
+                    Paragraph("<b>Original source text</b>", label_style),
+                    Paragraph(safe_text(source_text), value_style),
+                ],
+                [
+                    Paragraph("<b>Review status</b>", label_style),
+                    Paragraph("Needs review", value_style),
+                ],
+            ]
+            table = Table(rows, colWidths=[48 * mm, 117 * mm], hAlign="LEFT")
+            table.setStyle(
+                TableStyle(
+                    [
+                        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D0D7DE")),
+                        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F2F6FA")),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                        ("TOPPADDING", (0, 0), (-1, -1), 6),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ]
+                )
+            )
+            elements.extend(
+                [
+                    Paragraph(f"Entry {index}", heading_style),
+                    table,
+                    Spacer(1, 10),
+                ]
+            )
+
+    elements.extend(
+        [
+            Spacer(1, 10),
+            Paragraph(
+                "<b>Important:</b> This slip only reproduces text explicitly "
+                "recorded in the prescription or entered during review. "
+                "It does not identify food-drug interactions, decide whether "
+                "an instruction is medically appropriate, or provide dietary "
+                "or medication advice. Confirm unclear instructions with a "
+                "qualified doctor or pharmacist.",
+                body_style,
+            ),
+            Paragraph(
+                "All entries remain unverified until checked against the "
+                "original prescription.",
+                body_style,
+            ),
+        ]
+    )
+
+    doc.build(elements)
+    buffer.seek(0)
+    return buffer.getvalue()
